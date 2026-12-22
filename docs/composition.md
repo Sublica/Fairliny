@@ -12,8 +12,8 @@ face family shares three engines it never reimplements:
 
 ## Single-instance injection
 
-A host that embeds Metera itself (LicoUp collecting agent-side usage)
-and embeds Fairliny must not end up with two journal engines. The
+A host that embeds Metera itself to collect agent-side usage and
+embeds Fairliny must not end up with two journal engines. The
 composition root owns the engines; faces receive handles:
 
 ```

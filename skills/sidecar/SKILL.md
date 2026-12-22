@@ -41,15 +41,14 @@ JSON reply per stdout line.
 
 ## Rules that keep the contract
 
-- Configuration lands by launch flags or environment: `--config` /
-  `FAIRLINY_CONFIG` for the routes document, `--state-root` /
-  `FAIRLINY_STATE_ROOT` for the metering data home (default
+- Pass `--config` for the routes document and
+  `--state-root` for the metering data home (default
   `~/.fairliny`, else `fairliny` under `XDG_STATE_HOME` or
   `LOCALAPPDATA`, never the working directory), `--no-meter` for
   in-memory counters with no journal.
-- Credentials arrive through `FAIRLINY_HANDOFF_FD` — an inherited file
-  descriptor carrying the `CredentialHandoff` document.
-  `FAIRLINY_EPOCH_FILE` names the file the custody owner rewrites on
+- `--handoff-fd` names the inherited descriptor (at least 3) carrying
+  the `CredentialHandoff` document.
+  `--epoch-file` or `custody.epoch_file` names the file the custody owner rewrites on
   epoch rotation; without it the lease resolves but revocation has no
   channel.
 - A malformed route entry refuses startup rather than running half a

@@ -1,6 +1,6 @@
 //! fairliny — the unified model gateway.
 //!
-//! `fairliny serve [--config FILE] [--state-root DIR] [--no-meter]` runs
+//! `fairliny serve` runs
 //! the NDJSON sidecar: one request per stdin line, one reply per stdout
 //! line. The process composes, it does not listen — the host owns the
 //! sockets, the custody, and the epoch file it rotates to revoke.
@@ -27,8 +27,7 @@ use fairliny_gateway::router::Router;
 use fairliny_gateway::service::Service;
 use fairliny_gateway::{Error, Result};
 
-/// The default data home when `--state-root` and `FAIRLINY_STATE_ROOT`
-/// both stay silent: `~/.fairliny` under the home directory, else
+/// The default data home without `--state-root`: `~/.fairliny`, else
 /// `fairliny` under the platform state directory (`XDG_STATE_HOME`,
 /// `LOCALAPPDATA`). Only absolute bases count, so metering data never
 /// lands in the working directory — `None` when no base resolves.
@@ -48,38 +47,56 @@ fn default_state_root(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
         })
 }
 
-/// The metering data home: the explicit flag or variable, else the
-/// default; refused when nothing resolves outside the working directory.
-fn state_root(args: &[String]) -> Result<PathBuf> {
-    flag_value(args, "--state-root")
-        .or_else(|| std::env::var("FAIRLINY_STATE_ROOT").ok())
-        .map(PathBuf::from)
-        .or_else(|| default_state_root(|name| std::env::var(name).ok()))
-        .ok_or_else(|| {
-            Error::Request(
-                "no metering state root: set --state-root or FAIRLINY_STATE_ROOT, \
-                 or pass --no-meter"
-                    .to_owned(),
-            )
-        })
+#[derive(Default)]
+struct Options {
+    config: Option<String>,
+    state_root: Option<PathBuf>,
+    no_meter: bool,
+    handoff_fd: Option<i32>,
+    epoch_file: Option<PathBuf>,
 }
 
-fn flag_value(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|arg| arg == name)
-        .and_then(|index| args.get(index + 1))
-        .cloned()
+impl Options {
+    fn parse(args: &[String]) -> Result<Self> {
+        let mut options = Self::default();
+        let mut args = args.iter();
+        while let Some(flag) = args.next() {
+            let mut operand = || {
+                args.next()
+                    .filter(|arg| !arg.trim().is_empty() && !arg.starts_with('-'))
+                    .ok_or_else(|| Error::Request(format!("{flag} requires a value")))
+            };
+            match flag.as_str() {
+                "--config" if options.config.is_none() => options.config = Some(operand()?.clone()),
+                "--state-root" if options.state_root.is_none() => {
+                    options.state_root = Some(operand()?.into())
+                }
+                "--no-meter" if !options.no_meter => options.no_meter = true,
+                "--handoff-fd" if options.handoff_fd.is_none() => {
+                    let raw = operand()?;
+                    let fd = raw
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|fd| *fd >= 3 && raw.bytes().all(|b| b.is_ascii_digit()))
+                        .ok_or_else(|| {
+                            Error::Request("--handoff-fd requires a descriptor >= 3".into())
+                        })?;
+                    options.handoff_fd = Some(fd);
+                }
+                "--epoch-file" if options.epoch_file.is_none() => {
+                    options.epoch_file = Some(operand()?.into())
+                }
+                _ => return Err(Error::Request("unknown or repeated serve argument".into())),
+            }
+        }
+        Ok(options)
+    }
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  fairliny serve [--config FILE] [--state-root DIR] [--no-meter]\n\n\
-         environment:\n  \
-         FAIRLINY_CONFIG       routes document (same shape as --config)\n  \
-         FAIRLINY_STATE_ROOT   metering data home (default ~/.fairliny, else\n                        \
-         fairliny under XDG_STATE_HOME or LOCALAPPDATA)\n  \
-         FAIRLINY_HANDOFF_FD   inherited fd carrying the CredentialHandoff document\n  \
-         FAIRLINY_EPOCH_FILE   file the custody owner rewrites to rotate the lease epoch"
+        "usage: fairliny serve [--config FILE] [--state-root DIR] [--no-meter] \
+         [--handoff-fd FD [--epoch-file FILE]]"
     );
     exit(2)
 }
@@ -107,37 +124,50 @@ fn upstream_deadline(config: &Value) -> Result<Option<Duration>> {
 /// its copy freely without ever retiring the host's descriptor.
 #[cfg(unix)]
 fn read_handoff_fd(fd: std::os::fd::RawFd) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    use std::os::fd::BorrowedFd;
-    // SAFETY: the host contract behind FAIRLINY_HANDOFF_FD guarantees an
-    // open descriptor; borrowing it does not take ownership.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let channel = std::fs::File::from(
-        borrowed
-            .try_clone_to_owned()
-            .map_err(|error| Error::Credential(format!("handoff channel: {error}")))?,
-    );
+    use std::os::fd::FromRawFd;
+    // SAFETY: fcntl checks even a closed descriptor without first assuming
+    // that an untrusted CLI number is a valid BorrowedFd.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 {
+        return Err(Error::Credential(format!(
+            "handoff channel: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: the successful duplication returned a fresh descriptor we own.
+    let channel = unsafe { std::fs::File::from_raw_fd(copy) };
     Leases::read_handoff(channel)
 }
 
-/// Read and install the handoff the host left on the inherited fd.
-///
-/// The channel and the epoch source are the two custody answers the
-/// runtime needs: `FAIRLINY_EPOCH_FILE` gives revocation a way to arrive;
-/// without it the lease runs against its own minted epoch — functional,
-/// but revocation has no channel.
-fn install_handoff_if_offered(leases: &Leases) -> Result<()> {
-    let Some(fd) = std::env::var("FAIRLINY_HANDOFF_FD")
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok())
-    else {
+fn install_handoff_if_offered(leases: &Leases, options: &Options, config: &Value) -> Result<()> {
+    let configured = config
+        .get("custody")
+        .map(|custody| {
+            custody
+                .as_object()
+                .filter(|fields| fields.len() == 1)
+                .and_then(|fields| fields.get("epoch_file"))
+                .and_then(Value::as_str)
+                .filter(|path| !path.trim().is_empty() && !path.contains('\0'))
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    Error::Request("custody requires only a nonempty epoch_file path".into())
+                })
+        })
+        .transpose()?;
+    let epoch = options.epoch_file.as_ref().or(configured.as_ref());
+    let Some(fd) = options.handoff_fd else {
+        if epoch.is_some() {
+            return Err(Error::Request("an epoch file requires --handoff-fd".into()));
+        }
         return Ok(());
     };
     #[cfg(unix)]
     {
         let document = read_handoff_fd(fd)?;
-        match std::env::var("FAIRLINY_EPOCH_FILE") {
-            Ok(path) => leases.install_handoff(&document, Arc::new(FileEpochSource::new(path))),
-            Err(_) => leases.install_handoff_self_epoch(&document),
+        match epoch {
+            Some(path) => leases.install_handoff(&document, Arc::new(FileEpochSource::new(path))),
+            None => leases.install_handoff_self_epoch(&document),
         }
     }
     #[cfg(not(unix))]
@@ -150,10 +180,12 @@ fn install_handoff_if_offered(leases: &Leases) -> Result<()> {
 }
 
 async fn serve(args: &[String]) -> Result<()> {
-    let config_text = flag_value(args, "--config")
-        .or_else(|| std::env::var("FAIRLINY_CONFIG").ok())
+    let options = Options::parse(args)?;
+    let config_text = options
+        .config
+        .as_ref()
         .map(|path| {
-            std::fs::read_to_string(&path)
+            std::fs::read_to_string(path)
                 .map_err(|error| Error::Request(format!("config {path}: {error}")))
         })
         .transpose()?;
@@ -164,16 +196,20 @@ async fn serve(args: &[String]) -> Result<()> {
     };
 
     let leases = Leases::disconnected();
-    install_handoff_if_offered(&leases)?;
+    install_handoff_if_offered(&leases, &options, &config)?;
     let transport = Arc::new(a4mp::ReqwestTransport::new());
     let mut router = Router::new(transport, Arc::new(leases));
     router.load_routes(&config)?;
     let deadline = upstream_deadline(&config)?;
 
-    let meter = if args.iter().any(|arg| arg == "--no-meter") {
+    let meter = if options.no_meter {
         Meter::unmetered()
     } else {
-        Meter::open(&state_root(args)?)?
+        let root = options
+            .state_root
+            .or_else(|| default_state_root(|name| std::env::var(name).ok()))
+            .ok_or_else(|| Error::Request("set --state-root or pass --no-meter".into()))?;
+        Meter::open(&root)?
     };
     let service = Service::new(router, meter).with_upstream_deadline(deadline);
     // Tokio's stdin reads through its blocking pool, so an idle sidecar
@@ -246,6 +282,46 @@ mod deadline_tests {
 #[cfg(test)]
 mod state_root_tests {
     use super::*;
+
+    #[test]
+    fn malformed_options_never_fall_back_to_defaults() {
+        for args in [
+            "--config",
+            "--state-root --no-meter",
+            "--epoch-file",
+            "--handoff-fd",
+            "--handoff-fd bad",
+            "--handoff-fd -1",
+            "--handoff-fd 0",
+            "--handoff-fd 2",
+            "--handoff-fd 2147483648",
+            "--handoff-fd 4 --handoff-fd 5",
+            "--epoch-file --handoff-fd 3",
+            "--no-meter extra",
+            "--unknown",
+        ] {
+            let words: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+            assert!(Options::parse(&words).is_err(), "{args}");
+        }
+        for flag in ["--config", "--state-root", "--epoch-file", "--handoff-fd"] {
+            assert!(Options::parse(&[flag.into(), " ".into()]).is_err());
+        }
+        for custody in [
+            serde_json::json!({"epoch_file": null}),
+            serde_json::json!({"epoch_file": ""}),
+            serde_json::json!({"epochFile":"file"}),
+            serde_json::json!({"epoch_file":"file"}),
+        ] {
+            assert!(
+                install_handoff_if_offered(
+                    &Leases::disconnected(),
+                    &Options::default(),
+                    &serde_json::json!({"custody":custody})
+                )
+                .is_err()
+            );
+        }
+    }
 
     /// An absolute path in this platform's form.
     fn absolute(name: &str) -> String {
@@ -324,7 +400,7 @@ mod tests {
 
     /// One API-key handoff minted under a fresh epoch — the document the
     /// host would leave on the inherited descriptor.
-    fn handoff_bytes() -> Vec<u8> {
+    fn handoff_bytes(epoch: String) -> Vec<u8> {
         let credential = credential_lease::LeasedCredential::new(
             uuid::Uuid::new_v4().to_string(),
             credential_lease::SecretBytes::try_from_bytes(b"test-material".to_vec())
@@ -334,23 +410,19 @@ mod tests {
         .expect("credential");
         let mut credentials = BTreeMap::new();
         credentials.insert(ProviderCredential::ApiKey, vec![credential]);
-        credential_lease::CredentialHandoff::new(
-            credentials,
-            Duration::from_secs(3600),
-            uuid::Uuid::new_v4().to_string(),
-        )
-        .expect("handoff")
-        .to_json()
-        .expect("document")
-        .expose_bytes()
-        .to_vec()
+        credential_lease::CredentialHandoff::new(credentials, Duration::from_secs(3600), epoch)
+            .expect("handoff")
+            .to_json()
+            .expect("document")
+            .expose_bytes()
+            .to_vec()
     }
 
     #[test]
     fn the_inherited_descriptor_survives_the_handoff_read() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("handoff.json");
-        std::fs::write(&path, handoff_bytes()).expect("write");
+        std::fs::write(&path, handoff_bytes(uuid::Uuid::new_v4().to_string())).expect("write");
         let file = std::fs::File::open(&path).expect("open");
         let fd = file.as_raw_fd();
 
@@ -370,5 +442,30 @@ mod tests {
             .install_handoff_self_epoch(&document)
             .expect("install");
         assert!(leases.slot().resolve(ProviderCredential::ApiKey).is_ok());
+    }
+
+    #[test]
+    fn either_epoch_source_revokes_on_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let epoch_path = dir.path().join("epoch");
+        let document = dir.path().join("handoff");
+        let epoch = uuid::Uuid::new_v4().to_string();
+        std::fs::write(&document, handoff_bytes(epoch.clone())).unwrap();
+        for from_cli in [false, true] {
+            std::fs::write(&epoch_path, &epoch).unwrap();
+            let file = std::fs::File::open(&document).unwrap();
+            let mut args = vec!["--handoff-fd".into(), file.as_raw_fd().to_string()];
+            let config = if from_cli {
+                args.extend(["--epoch-file".into(), epoch_path.to_str().unwrap().into()]);
+                Value::Null
+            } else {
+                serde_json::json!({"custody":{"epoch_file":epoch_path}})
+            };
+            let leases = Leases::disconnected();
+            install_handoff_if_offered(&leases, &Options::parse(&args).unwrap(), &config).unwrap();
+            assert!(leases.slot().resolve(ProviderCredential::ApiKey).is_ok());
+            std::fs::write(&epoch_path, uuid::Uuid::new_v4().to_string()).unwrap();
+            assert!(leases.slot().resolve(ProviderCredential::ApiKey).is_err());
+        }
     }
 }

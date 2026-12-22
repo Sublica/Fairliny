@@ -1,7 +1,7 @@
 # Integration modes
 
 Two ways to consume the gateway, one semantics. A Rust host embeds the
-`fairliny` crate and composes the router, the lease port and the meter
+`fairliny-gateway` crate and composes the router, the lease port and the meter
 itself; a host in any other language spawns `fairliny serve` and speaks
 one JSON object per line over stdio — both paths land on the same
 `Service::dispatch`.
@@ -10,7 +10,7 @@ one JSON object per line over stdio — both paths land on the same
 
 ```toml
 [dependencies]
-fairliny = "0.1"
+fairliny-gateway = "0.1"
 ```
 
 ```rust
@@ -44,7 +44,7 @@ Prometheus/OpenMetrics text a host mounts at its own `/metrics` route.
 ## Sidecar — `fairliny serve`
 
 ```sh
-fairliny serve [--config routes.json] [--state-root DIR] [--no-meter]
+fairliny serve [--config routes.json] [--state-root DIR] [--no-meter] [--handoff-fd FD [--epoch-file FILE]]
 ```
 
 One `{"id":N,"method":...,"params":{}}` per stdin line, one
@@ -59,7 +59,8 @@ three wire dialects (`openai-chat-completions`, `openai-responses`,
 its `requestId`. Replies and frames for different requests may
 interleave — correlate by `id`. The process composes, it does not
 listen — the host owns the sockets, the custody channel
-(`FAIRLINY_HANDOFF_FD`) and the epoch file (`FAIRLINY_EPOCH_FILE`) it
+(`--handoff-fd FD`, Unix descriptor >= 3) and the epoch file
+(`--epoch-file FILE` or `custody.epoch_file` in the routes document) it
 rewrites to revoke.
 
 The routes document is one object:

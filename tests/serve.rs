@@ -374,7 +374,7 @@ async fn the_loop_answers_and_settles_one_forwarded_request() {
     assert!(
         facts.iter().any(|fact| {
             fact.scope_ref == "gateway:forwarded"
-                && fact.metric == "licoup.tokens.input"
+                && fact.metric == token_usage_detector::metrics::TOKENS_INPUT
                 && fact.value.as_deref() == Some("3")
         }),
         "the settled input count is a fact: {facts:?}"
@@ -1087,7 +1087,7 @@ async fn chat_stream_relays_dialect_frames_and_settles_tail_usage() {
     assert!(
         facts.iter().any(|fact| {
             fact.scope_ref == "gateway:forwarded"
-                && fact.metric == "licoup.tokens.input"
+                && fact.metric == token_usage_detector::metrics::TOKENS_INPUT
                 && fact.value.as_deref() == Some("3")
         }),
         "the settled input count is a fact: {facts:?}"

@@ -42,7 +42,7 @@ hook — never inside it.
 ## `fairliny serve`
 
 ```
-fairliny serve [--config routes.json] [--state-root DIR]
+fairliny serve [--config routes.json] [--state-root DIR] [--no-meter] [--handoff-fd FD [--epoch-file FILE]]
 ```
 
 Requests are one JSON object per line: `{"id":N,"method":...,"params":{}}`.
@@ -60,18 +60,19 @@ requests may interleave — correlate by `id`. `upstreamDeadlineSecs`
 absent or `0` waits unbounded — the caller cancels; a positive value
 bounds one upstream call.
 
-- `--config` / `FAIRLINY_CONFIG` — routes document:
+- `--config` names the routes document:
   `{"routes":[{"model":"chat","provider":"openai","upstreamModel":"gpt-4o-mini","protocol":"openai-chat-completions","auth":"api-key"}]}`
-- `--state-root` / `FAIRLINY_STATE_ROOT` — the metering data home
+- `--state-root` selects the metering data home
   (default `~/.fairliny`, else `fairliny` under `XDG_STATE_HOME` or
   `LOCALAPPDATA`; never the working directory — with no absolute base
   the process refuses to start metered); `--no-meter` keeps counters in
   memory and skips the journal.
-- `FAIRLINY_HANDOFF_FD` — an inherited file descriptor carrying the
-  `CredentialHandoff` document (unix). `FAIRLINY_EPOCH_FILE` names the
-  file the custody owner rewrites on epoch rotation; without it the
-  lease runs against its own minted epoch — resolution works, revocation
-  has no channel.
+- `--handoff-fd` names an inherited Unix descriptor (at least 3) carrying
+  the `CredentialHandoff` document. Pass only the number, never the credentials.
+  `--epoch-file` names the file the custody owner rewrites on rotation,
+  overriding `{"custody":{"epoch_file":"epoch.txt"}}` in the routes document.
+  Either source requires a handoff. Without either, the lease uses its
+  minted epoch and cannot be revoked by rotation.
 
 ## Verify
 
