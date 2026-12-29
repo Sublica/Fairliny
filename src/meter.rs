@@ -135,11 +135,19 @@ impl Admissions {
     /// Open the counters file under `root`; a missing or stale-schema file
     /// starts empty, as the recorder's own open does.
     fn open(path: PathBuf) -> Result<Self> {
-        let counters = collection_store::fs::read_private_text_bounded(&path, MAX_COUNTERS_BYTES)
-            .map_err(|error| Error::Meter(error.to_string()))?
-            .and_then(|text| serde_json::from_str::<Counters>(&text).ok())
-            .filter(|document| document.schema_version == *COUNTERS_SCHEMA)
-            .unwrap_or_default();
+        let raw = collection_store::fs::read_private_text_bounded(&path, MAX_COUNTERS_BYTES)
+            .map_err(|error| Error::Meter(error.to_string()))?;
+        // Never overwrite malformed evidence. Continue metering in memory
+        // while the journal and the forwarded request stay independent.
+        let counters = match raw
+            .as_deref()
+            .map(serde_json::from_str::<Counters>)
+            .transpose()
+        {
+            Ok(Some(doc)) if doc.schema_version == *COUNTERS_SCHEMA => doc,
+            Ok(_) => Counters::default(),
+            Err(_) => return Ok(Self::in_memory()),
+        };
         Ok(Self {
             path: Some(path),
             counters,
@@ -295,6 +303,7 @@ impl Meter {
         binding: SourceBinding,
     ) -> Result<Self> {
         let admissions = Admissions::open(state_root.as_ref().join(COUNTERS_FILE))?;
+        let initial_failures = u64::from(admissions.path.is_none());
         let admission = {
             let host = host
                 .lock()
@@ -306,7 +315,7 @@ impl Meter {
             journal: Some(host),
             admission: Some(admission),
             sequence: AtomicU64::new(0),
-            failures: AtomicU64::new(0),
+            failures: AtomicU64::new(initial_failures),
         })
     }
 
@@ -619,6 +628,20 @@ mod tests {
         let day = OffsetDateTime::now_utc().date().to_string();
         assert_eq!(reloaded.counters.days[&day].models[FOLDED_LABEL], 2);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corrupt_admissions_are_not_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        collection_store::fs::ensure_private_dir(root.path()).unwrap();
+        let path = root.path().join(COUNTERS_FILE);
+        collection_store::fs::atomic_write_private_text_bounded(&path, "{", MAX_COUNTERS_BYTES)
+            .unwrap();
+        let meter = Meter::open(root.path()).unwrap();
+        meter.admit_request("agent", "model");
+        meter.flush();
+        assert_eq!(meter.failure_count(), 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{");
     }
 
     #[test]

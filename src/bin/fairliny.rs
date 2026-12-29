@@ -134,7 +134,8 @@ fn read_handoff_fd(fd: std::os::fd::RawFd) -> Result<zeroize::Zeroizing<Vec<u8>>
             std::io::Error::last_os_error()
         )));
     }
-    // SAFETY: the successful duplication returned a fresh descriptor we own.
+    // SAFETY: F_DUPFD_CLOEXEC returned a fresh, nonnegative descriptor.
+    // File is its only owner and closes only this duplicate on every exit.
     let channel = unsafe { std::fs::File::from_raw_fd(copy) };
     Leases::read_handoff(channel)
 }
@@ -214,16 +215,16 @@ async fn serve(args: &[String]) -> Result<()> {
     let service = Service::new(router, meter).with_upstream_deadline(deadline);
     // Tokio's stdin reads through its blocking pool, so an idle sidecar
     // still yields the runtime to the settlement tasks replies spawned.
-    service
+    let result = service
         .serve(
             tokio::io::BufReader::new(tokio::io::stdin()),
             tokio::io::stdout(),
         )
         .await
-        .map_err(|error| Error::Request(format!("serve loop: {error}")))?;
+        .map_err(|error| Error::Request(format!("serve loop: {error}")));
     // Drain settlements so a settled request is never lost to process exit.
     service.flush_metering().await;
-    Ok(())
+    result
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -431,6 +432,7 @@ mod tests {
 
         // The host-owned descriptor is still live: the File the channel
         // read through only ever owned a duplicate of it.
+        // SAFETY: file owns fd for this entire borrow; try_clone creates a distinct descriptor.
         let still_open = unsafe { BorrowedFd::borrow_raw(fd) }
             .try_clone_to_owned()
             .expect("the inherited descriptor is still open");

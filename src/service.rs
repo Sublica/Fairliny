@@ -178,7 +178,7 @@ pub struct Service {
     /// In-flight request claims, for `chat.cancel`.
     inflight: Arc<InFlight>,
     /// Spawned chat tasks, reaped like the settlement set.
-    forward: Mutex<JoinSet<()>>,
+    forward: Mutex<JoinSet<std::io::Result<()>>>,
 }
 
 impl Service {
@@ -232,11 +232,30 @@ impl Service {
         }
     }
 
-    /// Reap forward tasks that already finished — the same bound
-    /// `reap_settlements` keeps on the settlement set.
-    fn reap_forward(&self) {
-        let mut tasks = lock(&self.forward);
-        while tasks.try_join_next().is_some() {}
+    /// Reap finished writers even while the host keeps stdin open. Pin
+    /// the current read so a completion cannot discard a partial line.
+    async fn next_line(
+        &self,
+        input: &mut (impl AsyncBufRead + Unpin),
+        line: &mut Vec<u8>,
+    ) -> std::io::Result<InputLine> {
+        let read = read_capped_line(input, line);
+        tokio::pin!(read);
+        loop {
+            tokio::select! {
+                biased;
+                Some(joined) = std::future::poll_fn(|cx| lock(&self.forward).poll_join_next(cx)) => {
+                    Self::forward_result(joined)?;
+                }
+                result=&mut read => return result,
+            }
+        }
+    }
+
+    fn forward_result(
+        joined: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
+    ) -> std::io::Result<()> {
+        joined.map_err(|_| std::io::Error::other("gateway forward task failed"))?
     }
 
     /// Parse `{dialect, body, agent?}` into the canonical request, resolve
@@ -349,10 +368,25 @@ impl Service {
         output: impl AsyncWrite + Unpin + Send + 'static,
     ) -> std::io::Result<()> {
         let writer: SharedWriter = Arc::new(tokio::sync::Mutex::new(Box::new(output)));
+        let mut result = self.serve_requests(&mut input, writer).await;
+        // Whether the reader ended or a writer failed, give every admitted
+        // request its settlement path before returning the first error.
+        let mut drained = std::mem::take(&mut *lock(&self.forward));
+        while let Some(joined) = drained.join_next().await {
+            result = result.and(Self::forward_result(joined));
+        }
+        result
+    }
+
+    async fn serve_requests(
+        &self,
+        input: &mut (impl AsyncBufRead + Unpin),
+        writer: SharedWriter,
+    ) -> std::io::Result<()> {
         let mut line = Vec::new();
         loop {
             line.clear();
-            match read_capped_line(&mut input, &mut line).await? {
+            match self.next_line(input, &mut line).await? {
                 InputLine::Eof => break,
                 InputLine::Oversized => {
                     write_line(
@@ -402,7 +436,6 @@ impl Service {
                         write_line(&writer, &error_reply(id, "request id in-flight")).await?;
                         continue;
                     };
-                    self.reap_forward();
                     let meter = Arc::clone(&self.meter);
                     let settle = Arc::clone(&self.settle);
                     let deadline = self.upstream_deadline;
@@ -412,20 +445,12 @@ impl Service {
                         tasks.spawn(async move {
                             let result = buffered_result(&meter, &settle, deadline, prepared).await;
                             drop(claim);
-                            let _ = write_line(&task_writer, &reply(id, result)).await;
+                            write_line(&task_writer, &reply(id, result)).await
                         });
                     } else {
                         tasks.spawn(async move {
-                            run_stream(
-                                &task_writer,
-                                &meter,
-                                &settle,
-                                deadline,
-                                id,
-                                prepared,
-                                claim,
-                            )
-                            .await;
+                            run_stream(&task_writer, &meter, &settle, deadline, id, prepared, claim)
+                                .await
                         });
                     }
                 }
@@ -435,10 +460,6 @@ impl Service {
                 }
             }
         }
-        // In-flight work runs to completion — its replies still belong on
-        // the wire.
-        let mut drained = std::mem::take(&mut *lock(&self.forward));
-        while drained.join_next().await.is_some() {}
         Ok(())
     }
 
@@ -599,7 +620,7 @@ enum PumpOutcome {
     Done,
     Ended(a4mp::Error),
     Deadline,
-    WriteFailed,
+    WriteFailed(std::io::Error),
 }
 
 /// What the pump accumulated while it ran. Lives outside the deadline
@@ -668,8 +689,8 @@ async fn pump_frames(
     let mut encoder = a4mp::wire::stream_encoder(dialect, &client_model);
     for frame in encoder.preamble() {
         state.wrote_frame = true;
-        if write_line(writer, &frame_line(id, &frame)).await.is_err() {
-            return PumpOutcome::WriteFailed;
+        if let Err(error) = write_line(writer, &frame_line(id, &frame)).await {
+            return PumpOutcome::WriteFailed(error);
         }
     }
     loop {
@@ -681,8 +702,8 @@ async fn pump_frames(
                 }
                 for frame in encoder.encode(&event) {
                     state.wrote_frame = true;
-                    if write_line(writer, &frame_line(id, &frame)).await.is_err() {
-                        return PumpOutcome::WriteFailed;
+                    if let Err(error) = write_line(writer, &frame_line(id, &frame)).await {
+                        return PumpOutcome::WriteFailed(error);
                     }
                 }
                 state.losses.extend(encoder.drain_losses());
@@ -693,8 +714,8 @@ async fn pump_frames(
     }
     for frame in encoder.finish() {
         state.wrote_frame = true;
-        if write_line(writer, &frame_line(id, &frame)).await.is_err() {
-            return PumpOutcome::WriteFailed;
+        if let Err(error) = write_line(writer, &frame_line(id, &frame)).await {
+            return PumpOutcome::WriteFailed(error);
         }
     }
     state.losses.extend(encoder.drain_losses());
@@ -714,7 +735,7 @@ async fn run_stream(
     id: Value,
     mut prepared: PreparedChat,
     claim: Claim,
-) {
+) -> std::io::Result<()> {
     let provider = prepared.bound.provider.as_str().to_owned();
     let mut state = PumpState {
         wrote_frame: false,
@@ -730,14 +751,14 @@ async fn run_stream(
     };
     spawn_settle(meter, settle, provider, state.last_usage);
     let line = match outcome {
-        PumpOutcome::Done => Some(end_line(&id, "done", &state.losses, None)),
+        PumpOutcome::Done => end_line(&id, "done", &state.losses, None),
         PumpOutcome::Deadline => {
             let error = Error::UpstreamDeadline(deadline.unwrap_or_default()).to_string();
-            Some(if state.wrote_frame {
+            if state.wrote_frame {
                 end_line(&id, "error", &state.losses, Some(&error))
             } else {
                 error_reply(id, &error)
-            })
+            }
         }
         PumpOutcome::Ended(error) => {
             // Adapter failures surface through the same `adapter:`
@@ -745,18 +766,16 @@ async fn run_stream(
             // the wire, whether the call framed or not.
             let status = matches!(error, a4mp::Error::Cancelled);
             let message = Error::Adapter(error).to_string();
-            Some(match (state.wrote_frame, status) {
+            match (state.wrote_frame, status) {
                 (true, true) => end_line(&id, "cancelled", &state.losses, Some(&message)),
                 (true, false) => end_line(&id, "error", &state.losses, Some(&message)),
                 (false, _) => error_reply(id, &message),
-            })
+            }
         }
-        PumpOutcome::WriteFailed => None,
+        PumpOutcome::WriteFailed(error) => return Err(error),
     };
     drop(claim);
-    if let Some(line) = line {
-        let _ = write_line(writer, &line).await;
-    }
+    write_line(writer, &line).await
 }
 
 #[cfg(test)]
@@ -850,6 +869,11 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn panicked_forward_is_not_a_successful_reply() {
+        let handle = tokio::spawn(async { panic!("fixture") });
+        assert!(Service::forward_result(handle.await).is_err());
+    }
     fn poison<T>(mutex: &Mutex<T>) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = mutex.lock();

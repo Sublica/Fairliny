@@ -1362,3 +1362,93 @@ async fn a_cancelled_request_finishing_late_never_releases_a_reused_id() {
     );
     served.expect("serve loop");
 }
+
+#[tokio::test]
+async fn broken_forward_writer_is_observable_even_with_open_input() {
+    use tokio::io::{AsyncWriteExt, BufReader};
+    for method in ["chat.complete", "chat.stream"] {
+        let resolver = resolver_with_lease();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let router = if method == "chat.stream" {
+            let adapter = stream_adapter(Arc::clone(&resolver), requests, scripted_events(), false);
+            test_router_with(resolver, adapter)
+        } else {
+            test_router(resolver, requests)
+        };
+        let service = Service::new(router, Meter::unmetered());
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let (writer, reader) = tokio::io::duplex(64);
+        drop(reader);
+        tx.write_all(&request_line(1, method, chat_params(stream_body(), None)))
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.serve(BufReader::new(rx), writer),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        service.flush_metering().await;
+        assert_eq!(service.settle_len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn failed_end_line_still_settles_tail_usage_once() {
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    struct RejectEnd;
+    impl tokio::io::AsyncWrite for RejectEnd {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let line: serde_json::Value = serde_json::from_slice(data).unwrap();
+            if line["stream"] == "end" {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            } else {
+                Poll::Ready(Ok(data.len()))
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let resolver = resolver_with_lease();
+    let adapter = stream_adapter(
+        Arc::clone(&resolver),
+        Arc::new(Mutex::new(Vec::new())),
+        scripted_events(),
+        false,
+    );
+    let service = Service::new(test_router_with(resolver, adapter), test_meter(dir.path()));
+    let line = request_line(2, "chat.stream", chat_params(stream_body(), None));
+    assert_eq!(
+        service
+            .serve(line.as_slice(), RejectEnd)
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    service.flush_metering().await;
+    let facts = service.meter().facts();
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|f| f.metric == token_usage_detector::metrics::TOKENS_INPUT
+                && f.value.as_deref() == Some("3"))
+            .count(),
+        1
+    );
+}
