@@ -10,7 +10,7 @@ one JSON object per line over stdio — both paths land on the same
 
 ```toml
 [dependencies]
-fairliny-gateway = "0.1"
+fairliny-gateway = "0.2"
 ```
 
 ```rust

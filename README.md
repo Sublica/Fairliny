@@ -29,6 +29,19 @@ hook — never inside it.
   on stdio; `metrics.exposition` returns text for a host-mounted
   `/metrics` route — Fairliny never opens a socket for metrics.
 
+## Upgrading to 0.2
+
+Use `fairliny-gateway = "0.2"` in the host manifest. If you call
+`Meter::compose` or `Meter::shared`, construct `SourceBinding` with
+`token-usage-detector` 0.3.1 or a compatible patch. Code that handles
+`Meter::usage_document` or `Meter::with_journal` must use the types from
+`agent-statistics` 0.5. Rust treats types from the previous minor
+versions of these crates as distinct types.
+
+Regenerate the affected lockfile entries with `cargo update -p fairliny-gateway`.
+Use `cargo tree -i wasmi` to check the resolved runtime. If the host also pins
+`metera-sdk` directly, allow version 0.3.1 or a compatible patch.
+
 ## Modules
 
 | Module | Owns |
