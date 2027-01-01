@@ -1,34 +1,77 @@
 name: Publish
 
-# Runs the default-branch copy of this file after Verify succeeds for a pushed
-# `<crate>-v<version>` tag, so a tagged commit can never supply the workflow
-# that receives the crates.io trusted-publishing identity.
 on:
-  workflow_run:
-    workflows: [Verify]
-    types: [completed]
+  push:
+    branches: [main]
+    paths: [".github/workflows/publish.yml", ".github/workflows/verify.yml"]
+    tags: ["fairliny-gateway-v[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing fairliny-gateway release tag
+        required: true
+        type: string
+      expected_sha:
+        description: Commit to match when triggered by a tag push
+        type: string
+      check_only:
+        description: Check authorization without publishing
+        type: boolean
+        default: true
 
 permissions: {}
 
 concurrency:
-  group: publish-${{ github.event.workflow_run.head_branch }}
+  group: publish-${{ github.event_name }}-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+  # Only the default branch handles OIDC. The tag job has no checkout,
+  # release environment or identity token. Workflow edits exercise the
+  # same route against the latest release tag, with uploads disabled.
+  dispatch:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Run the default branch publisher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+            sha="$GITHUB_SHA"
+            check_only=false
+          else
+            latest="$(gh api "repos/$GITHUB_REPOSITORY/tags?per_page=100" \
+              --jq '[.[] | select(.name | startswith("fairliny-gateway-v"))][0]')"
+            tag="$(jq -er .name <<< "$latest")"
+            sha="$(jq -er .commit.sha <<< "$latest")"
+            check_only=true
+          fi
+          [[ "$tag" =~ ^fairliny-gateway-v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]
+          gh workflow run publish.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+            -f tag="$tag" -f expected_sha="$sha" -f check_only="$check_only"
+
+  verify:
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && inputs.tag != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify.yml
+    with:
+      tag: ${{ inputs.tag }}
+
   publish:
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      contains(github.event.workflow_run.head_branch, '-v')
+    needs: verify
     runs-on: ubuntu-latest
     environment: release
     permissions:
       contents: read
       id-token: write
-    # No step in this job executes repository-controlled code: the toolchain
-    # is installed before checkout and pinned for every cargo call, cargo runs
-    # outside the checkout with an empty CARGO_HOME so repository cargo
-    # configuration is never read, and nothing is compiled under the token.
     steps:
       - name: Prepare an isolated publishing toolchain
         run: |
@@ -37,42 +80,41 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cargo-home" "$RUNNER_TEMP/publish"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.verify.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Bind the tag to reviewed default-branch source
-        id: crate
+      - name: Bind the tag to verified default-branch source
         working-directory: ${{ runner.temp }}/publish
         env:
-          TAG: ${{ github.event.workflow_run.head_branch }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
+          TAG: ${{ inputs.tag }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           RUSTUP_TOOLCHAIN: 1.95.0
           CARGO_HOME: ${{ runner.temp }}/cargo-home
         run: |
           set -euo pipefail
-          case "$TAG" in
-            *[!A-Za-z0-9._-]*) echo "::error::unexpected tag name"; exit 1 ;;
-          esac
+          [[ "$TAG" =~ ^fairliny-gateway-v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]
           repo="$GITHUB_WORKSPACE"
           git -C "$repo" fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
-          test "$(git -C "$repo" rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
-          git -C "$repo" merge-base --is-ancestor "$SHA" "refs/remotes/origin/$DEFAULT_BRANCH"
-          crate="${TAG%-v*}"
-          version="${TAG##*-v}"
-          actual="$(cargo metadata --no-deps --format-version 1 --manifest-path "$repo/Cargo.toml" | jq -r --arg c "$crate" '.packages[] | select(.name == $c) | .version')"
-          if [ "$actual" != "$version" ]; then
-            echo "::error::tag $TAG does not match workspace crate $crate ($actual)"
-            exit 1
-          fi
-          echo "name=$crate" >> "$GITHUB_OUTPUT"
+          sha="$(git -C "$repo" rev-parse HEAD)"
+          test "$sha" = "$VERIFIED_SHA"
+          test "$sha" = "$(git -C "$repo" rev-parse "refs/tags/$TAG^{commit}")"
+          if [[ -n "$EXPECTED_SHA" ]]; then test "$sha" = "$EXPECTED_SHA"; fi
+          git -C "$repo" merge-base --is-ancestor "$sha" "refs/remotes/origin/$DEFAULT_BRANCH"
+          version="$(cargo metadata --no-deps --format-version 1 --manifest-path "$repo/Cargo.toml" | jq -er '.packages[] | select(.name == "fairliny-gateway" and .publish != []) | .version')"
+          test "$TAG" = "fairliny-gateway-v$version"
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
+      - name: Confirm crates.io authentication
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: test -n "$CARGO_REGISTRY_TOKEN"
       - name: Publish
+        if: inputs.check_only == false
         working-directory: ${{ runner.temp }}/publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           CARGO_HOME: ${{ runner.temp }}/cargo-home
           RUSTUP_TOOLCHAIN: 1.95.0
-          CRATE: ${{ steps.crate.outputs.name }}
-        run: cargo publish --locked --no-verify --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" -p "$CRATE"
+        run: cargo publish --locked --no-verify --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" -p fairliny-gateway
